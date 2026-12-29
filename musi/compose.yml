@@ -1,0 +1,94 @@
+# MUSI 專用環境（測試機與生產機共用），差異只放在同目錄的 .env。
+# 說明見 README.md；.env 由 init.sh 產生，不進版控。
+name: musi
+
+x-php: &php
+  build: ./php
+  image: musi-php:local
+  user: "${APP_UID:?請先執行 init.sh}:${APP_GID:?請先執行 init.sh}"
+  working_dir: /var/www/musi
+  environment:
+    TZ: Asia/Taipei
+    HOME: /tmp
+    COMPOSER_HOME: /tmp/composer
+  volumes:
+    - ${APP_DIR:?請先執行 init.sh}:/var/www/musi
+  restart: unless-stopped
+
+services:
+  php:
+    <<: *php
+    depends_on:
+      mysql: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "php", "-r", "exit(@fsockopen('127.0.0.1', 9000) ? 0 : 1);"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  scheduler:
+    <<: *php
+    command: ["php", "artisan", "schedule:work"]
+    depends_on:
+      php: { condition: service_healthy }
+
+  nginx:
+    image: nginx:stable-alpine
+    environment:
+      TZ: Asia/Taipei
+    # 只綁定本機，由 Tailscale Serve 轉入；不可改成 0.0.0.0。
+    ports:
+      - "127.0.0.1:${HTTP_PORT:-8080}:80"
+    volumes:
+      - ${APP_DIR}:/var/www/musi:ro
+      - ./nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      php: { condition: service_healthy }
+    restart: unless-stopped
+
+  # MySQL 與 Redis 不對主機開放連接埠，只有同一個 compose 網路連得到。
+  mysql:
+    image: mysql:8.4
+    command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_unicode_ci"]
+    environment:
+      TZ: Asia/Taipei
+      MYSQL_DATABASE: musi
+      MYSQL_USER: musi
+      MYSQL_PASSWORD: ${DB_PASSWORD:?請先執行 init.sh}
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:?請先執行 init.sh}
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      # 走 TCP，避免首次初始化時的暫時伺服器被誤判為就緒
+      test: ["CMD-SHELL", "MYSQL_PWD=$$MYSQL_PASSWORD mysqladmin ping -h 127.0.0.1 -u musi --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  # 只在部署時用來建置前端
+  node:
+    image: node:22-alpine
+    profiles: ["tools"]
+    user: "${APP_UID}:${APP_GID}"
+    working_dir: /var/www/musi
+    environment:
+      HOME: /tmp
+    volumes:
+      - ${APP_DIR}:/var/www/musi
+
+volumes:
+  mysql-data:
+  redis-data:
